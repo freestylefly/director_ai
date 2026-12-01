@@ -13,10 +13,12 @@ AI 智能分镜 Pro v2.2 - 专业分镜制作系统
 """
 
 import os
+import re
 import json
 import shutil
 import time
 import gradio as gr
+import httpx
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any
 from datetime import datetime
@@ -37,6 +39,7 @@ from templates import (
 from prompt_generator import generate_shot_prompt, suggest_next_shot_template, generate_standard_shot_prompt, generate_standard_prompt_text
 from image_generator import create_generator, GenerationResult
 from smart_import import SmartImporter, FileParser, validate_and_fix_json
+from minimax_video import MINIMAX_VIDEO_MODE, generate_minimax_video
 from settings import settings, needs_setup
 from setup_wizard import run_wizard
 from canghe_api import CangheAPIClient, VideoModel
@@ -2252,6 +2255,27 @@ def generate_video_from_shot(
 
     log_lines.append(f"> [提示词] {full_prompt[:80]}..." if len(full_prompt) > 80 else f"> [提示词] {full_prompt}")
 
+    if gen_mode == MINIMAX_VIDEO_MODE:
+        if char_refs or prop_refs or scene_ref:
+            return "MiniMax text-to-video accepts a shot prompt only. Remove reference files.", None
+        if not prompt_text.strip():
+            return "Add a description or prompt to this shot before generating a video.", None
+        seconds = re.fullmatch(r"([0-9]+)[^0-9]?", str(duration))
+        if seconds is None:
+            return "Select a video duration in seconds.", None
+        try:
+            video_path = generate_minimax_video(
+                full_prompt, int(seconds.group(1)), current_project.aspect_ratio,
+                OUTPUTS_DIR / "minimax_video", shot.shot_number,
+            )
+        except httpx.HTTPError:
+            return "MiniMax video submission failed. Check your task history before submitting again.", None
+        except (ValueError, OSError) as exc:
+            return str(exc), None
+        shot.output_video = video_path
+        auto_save_project()
+        return f"MiniMax video saved to {video_path}", video_path
+
     # ===== 优先使用苍何 API =====
     config = get_saved_unified_config()
     if config.get("api_key") and config.get("video_enabled", True):
@@ -2519,7 +2543,7 @@ def get_video_shot_choices() -> List[str]:
     for shot in current_project.shots:
         has_image = shot.output_image and os.path.exists(shot.output_image)
         # 检查是否已有视频
-        has_video = False
+        has_video = bool(shot.output_video and os.path.isfile(shot.output_video))
         if shot.output_image:
             base_path = os.path.splitext(shot.output_image)[0]
             for ext in ['.mp4', '.webm', '.avi']:
@@ -2527,7 +2551,7 @@ def get_video_shot_choices() -> List[str]:
                     has_video = True
                     break
 
-        if has_image:
+        if has_image or has_video or shot.description or shot.generated_prompt:
             status = "🎬" if has_video else "⏳"
             choices.append(f"{status} 镜头 {shot.shot_number}")
 
@@ -2624,8 +2648,9 @@ def generate_all_videos(
     log_lines.append(f"> [参数] 运镜: {camera}")
 
     # 检查 ComfyUI 连接
-    service = get_ai_service()
-    if service.comfyui_client is None:
+    if gen_mode == MINIMAX_VIDEO_MODE:
+        log_lines.append("Using MiniMax H3 text-to-video.")
+    elif get_ai_service().comfyui_client is None:
         log_lines.append("> [错误] ComfyUI 未连接")
         log_lines.append("> [提示] 请先点击「连接 ComfyUI」按钮")
         return "\n".join(log_lines), []
@@ -2747,8 +2772,9 @@ def generate_all_videos_with_cli(
     cli_lines.append("=" * 50)
 
     # 检查 ComfyUI 连接
-    service = get_ai_service()
-    if service.comfyui_client:
+    if gen_mode == MINIMAX_VIDEO_MODE:
+        cli_lines.append("Using MiniMax H3 text-to-video.")
+    elif get_ai_service().comfyui_client:
         cli_lines.append(f"> [ComfyUI] ✓ 已连接 ({settings.comfyui_host}:{settings.comfyui_port})")
     else:
         cli_lines.append(f"> [ComfyUI] ✗ 未连接")
@@ -3768,7 +3794,11 @@ def get_video_cards_html() -> str:
         # 检查是否有对应的视频文件（基于图片路径推断）
         video_path = ""
         has_video = False
-        if shot.output_image:
+        if shot.output_video and os.path.isfile(shot.output_video):
+            video_path = shot.output_video
+            has_video = True
+            video_count += 1
+        elif shot.output_image:
             # 视频文件命名：与图片同名但扩展名为 .mp4
             base_path = os.path.splitext(shot.output_image)[0]
             for ext in ['.mp4', '.webm', '.avi']:
@@ -4071,7 +4101,9 @@ def get_video_stats_html() -> str:
     # 计算已生成视频数
     video_count = 0
     for shot in current_project.shots:
-        if shot.output_image:
+        if shot.output_video and os.path.isfile(shot.output_video):
+            video_count += 1
+        elif shot.output_image:
             base_path = os.path.splitext(shot.output_image)[0]
             for ext in ['.mp4', '.webm', '.avi']:
                 if os.path.exists(base_path + ext):
@@ -7154,6 +7186,10 @@ def ai_generate_project_summary() -> str:
 # 构建界面
 # ========================================
 
+def video_mode_radio(choices, **kwargs):
+    return gr.Radio([*choices, MINIMAX_VIDEO_MODE], **kwargs)
+
+
 def create_ui():
     """创建界面 - PC 全屏优化布局 (深色主题)"""
 
@@ -10139,7 +10175,7 @@ def create_ui():
                         clear_video_selection_btn = gr.Button("清空", elem_classes="secondary-btn", size="sm", scale=0, min_width=60)
                         generate_selected_video_btn = gr.Button("▶ 生成选中", elem_classes="primary-btn", size="sm", scale=1, min_width=100)
                     with gr.Row():
-                        video_gen_mode_quick = gr.Radio(
+                        video_gen_mode_quick = video_mode_radio(
                             ["图生视频", "文生视频"],
                             label="生成模式",
                             value="图生视频",
@@ -10228,7 +10264,7 @@ def create_ui():
                         # 左侧：设置区域
                         with gr.Column(scale=1):
                             # 生成模式
-                            video_gen_mode = gr.Radio(
+                            video_gen_mode = video_mode_radio(
                                 ["图生视频", "文生视频"],
                                 label="生成模式",
                                 value="图生视频",
